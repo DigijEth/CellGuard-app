@@ -31,5 +31,8 @@ data class CellGuardState(
     val detectEnabled: Boolean,
     val ratLock: Boolean,
     val suspect: List<String>,
-    val alerts: List<Alert>
+    val alerts: List<Alert>,
+    val traveling: Boolean = false,
+    val areas: Int = 0,
+    val loggedTowers: Int = 0
 )

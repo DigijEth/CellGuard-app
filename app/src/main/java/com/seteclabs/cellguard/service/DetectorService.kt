@@ -52,18 +52,23 @@ class DetectorService : Service() {
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var pollJob: Job? = null
+    private val survey by lazy { com.seteclabs.cellguard.data.SurveyDb(this) }
+    private val locator by lazy { com.seteclabs.cellguard.data.LocationTracker(this) }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        // Show the last-known state immediately so opening the app never starts blank.
+        runCatching { loadState() }.getOrNull()?.let { state.value = it }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Enter the foreground immediately with a baseline notification so the
         // start-foreground deadline is met before any root I/O runs.
         startForegroundState(state.value)
+        runCatching { locator.start() }
 
         if (pollJob?.isActive != true) {
             pollJob = scope.launch { pollLoop() }
@@ -74,6 +79,7 @@ class DetectorService : Service() {
     override fun onDestroy() {
         pollJob?.cancel()
         scope.cancel()
+        runCatching { locator.stop() }
         super.onDestroy()
     }
 
@@ -84,6 +90,7 @@ class DetectorService : Service() {
         while (scope.isActive) {
             val next = runCatching { buildState() }.getOrElse { state.value }
             state.value = next
+            runCatching { saveState(next) }
             updateNotification(next)
             handleAlert(next)
             delay(POLL_MS)
@@ -96,6 +103,10 @@ class DetectorService : Service() {
         val alertsJson = runCatching { RootBridge.ctlAlerts() }.getOrDefault("")
 
         val status = RootBridge.parseStatus(statusJson)
+        // Previous published state — used to carry forward any field the current
+        // poll couldn't read (transient root/framework miss), so nothing blanks out.
+        val prev = state.value
+        val rootOk = statusJson.isNotBlank()
 
         // Framework cell info (real CI/PCI/TAC/EARFCN + neighbors + signal when
         // ACCESS_FINE_LOCATION is granted) is the primary tower source; also asks
@@ -104,24 +115,34 @@ class DetectorService : Service() {
         val fwTowers = CellSource.read(this)
         val frameTowers = FrameDecoder.decodeFrames(framesText)
         val towers = if (fwTowers.isNotEmpty()) fwTowers else frameTowers
-        val serving = towers.firstOrNull { it.registered } ?: towers.firstOrNull()
-        val currentNeighbors = towers.filter { it !== serving && !it.registered }.distinct()
+        val freshServing = towers.firstOrNull { it.registered } ?: towers.firstOrNull()
+        val serving = freshServing ?: prev.serving
+        val currentNeighbors = towers.filter { it !== freshServing && !it.registered }.distinct()
         val neighbors = mergeNeighbors(currentNeighbors, serving)
+
+        // Location-tagged survey log: record every tower actually seen this poll
+        // at the current GPS fix. The DB clusters them into 2.5-mile areas and
+        // upserts per identity, so driving around builds a chain of areas.
+        val loc = locator.last
+        runCatching { survey.log(loc, towers, System.currentTimeMillis()) }
+        val areaCount = runCatching { survey.areaCount() }.getOrDefault(prev.areas)
+        val loggedTowers = runCatching { survey.towerCount() }.getOrDefault(prev.loggedTowers)
 
         val servingPlmn = status.plmn.takeIf { it.isNotBlank() && it != "?" }
             ?: FrameDecoder.firstPlmn(framesText)
 
         val suspect = buildSuspects(towers, servingPlmn, statusJson)
-        val alerts = parseAlerts(alertsJson)
+        val alerts = if (alertsJson.isBlank()) prev.alerts else parseAlerts(alertsJson)
 
         val plmn = servingPlmn
-            ?: serving?.let { it.mcc + it.mnc }?.takeIf { it.isNotBlank() }
-            ?: ""
+            ?: freshServing?.let { it.mcc + it.mnc }?.takeIf { it.isNotBlank() }
+            ?: prev.plmn
         val operator = status.operator.takeIf { it.isNotBlank() && it != "?" }
-            ?: serving?.op.orEmpty()
-        val rat = serving?.rat
+            ?: freshServing?.op?.takeIf { it.isNotBlank() }
+            ?: prev.operator
+        val rat = freshServing?.rat
             ?: status.rat.takeIf { it.isNotBlank() && it != "?" }
-            ?: ""
+            ?: prev.rat
 
         return CellGuardState(
             serving = serving,
@@ -129,17 +150,21 @@ class DetectorService : Service() {
             plmn = plmn,
             operator = operator,
             rat = rat,
-            frames = parseTotal(framesText) ?: status.frames,
-            blockEnabled = status.block,
-            detectEnabled = status.detect,
-            ratLock = status.ratLock,
+            frames = parseTotal(framesText) ?: status.frames.takeIf { it > 0 } ?: prev.frames,
+            blockEnabled = if (rootOk) status.block else prev.blockEnabled,
+            detectEnabled = if (rootOk) status.detect else prev.detectEnabled,
+            ratLock = if (rootOk) status.ratLock else prev.ratLock,
             suspect = suspect,
             alerts = alerts,
+            traveling = runCatching { locator.traveling }.getOrDefault(false),
+            areas = areaCount,
+            loggedTowers = loggedTowers,
         )
     }
 
     private data class SeenTower(val tower: Tower, val lastSeen: Long)
     private val neighborCache = LinkedHashMap<String, SeenTower>()
+    private val stateStore by lazy { java.io.File(filesDir, "cgstate.json") }
 
     private fun towerKey(t: Tower): String =
         "${t.rat}|${t.mcc}${t.mnc}|${t.ci}|${t.pci}|${t.earfcn}"
@@ -147,9 +172,12 @@ class DetectorService : Service() {
     /**
      * Neighbor towers arrive per-poll from getAllCellInfo(), which frequently
      * reports only the serving cell on any given scan. Publishing the raw per-poll
-     * list makes the table blink empty every 4s. Instead accumulate seen neighbors
-     * keyed by identity and age them out after [NEIGHBOR_TTL_MS], so a tower stays
-     * listed (with its most recent signal) until it is genuinely gone.
+     * list makes the table blink empty every 4s, and losing it entirely whenever
+     * the app process is killed and reopened. Instead the seen neighbors are kept
+     * in a cache keyed by identity: each poll upserts the towers it sees (refreshing
+     * their signal) and ages out only those unseen for longer than [NEIGHBOR_TTL_MS].
+     * The cache is persisted as part of the whole-state snapshot ([saveState]) and
+     * reloaded on service start ([loadState]), so the table survives app restarts.
      */
     private fun mergeNeighbors(current: List<Tower>, serving: Tower?): List<Tower> {
         val now = System.currentTimeMillis()
@@ -159,6 +187,91 @@ class DetectorService : Service() {
             k == servingKey || now - v.lastSeen > NEIGHBOR_TTL_MS
         }
         return neighborCache.values.sortedByDescending { it.lastSeen }.map { it.tower }
+    }
+
+    // ---- whole-state persistence -----------------------------------------
+    // The published CellGuardState is snapshotted to disk every poll and reloaded
+    // on start, so opening the app shows the last-known serving cell, neighbors,
+    // PLMN, frame count and alerts immediately instead of an empty screen.
+
+    private fun towerToJson(t: Tower, ls: Long?): org.json.JSONObject =
+        org.json.JSONObject().apply {
+            put("rat", t.rat); put("reg", t.registered)
+            put("mcc", t.mcc); put("mnc", t.mnc)
+            put("ci", t.ci); put("pci", t.pci); put("tac", t.tac); put("earfcn", t.earfcn)
+            t.rsrp?.let { put("rsrp", it) }; t.rsrq?.let { put("rsrq", it) }
+            put("op", t.op)
+            ls?.let { put("ls", it) }
+        }
+
+    private fun towerFromJson(o: org.json.JSONObject): Tower =
+        Tower(
+            rat = o.optString("rat"),
+            registered = o.optBoolean("reg"),
+            mcc = o.optString("mcc"),
+            mnc = o.optString("mnc"),
+            ci = o.optLong("ci", -1L),
+            pci = o.optInt("pci", -1),
+            tac = o.optInt("tac", -1),
+            earfcn = o.optInt("earfcn", -1),
+            rsrp = if (o.has("rsrp")) o.optInt("rsrp") else null,
+            rsrq = if (o.has("rsrq")) o.optInt("rsrq") else null,
+            op = o.optString("op"),
+        )
+
+    private fun saveState(s: CellGuardState) {
+        val o = org.json.JSONObject()
+        o.put("plmn", s.plmn); o.put("operator", s.operator); o.put("rat", s.rat)
+        o.put("frames", s.frames)
+        o.put("block", s.blockEnabled); o.put("detect", s.detectEnabled); o.put("ratLock", s.ratLock)
+        o.put("suspect", org.json.JSONArray(s.suspect))
+        s.serving?.let { o.put("serving", towerToJson(it, null)) }
+        val na = org.json.JSONArray()
+        neighborCache.values.forEach { na.put(towerToJson(it.tower, it.lastSeen)) }
+        o.put("neighbors", na)
+        val aa = org.json.JSONArray()
+        s.alerts.forEach { a ->
+            aa.put(org.json.JSONObject().apply { put("ts", a.ts); put("kind", a.kind); put("detail", a.detail) })
+        }
+        o.put("alerts", aa)
+        runCatching { stateStore.writeText(o.toString()) }
+    }
+
+    /** Reload the last snapshot (repopulating [neighborCache], dropping past-TTL neighbors). */
+    private fun loadState(): CellGuardState? {
+        val txt = runCatching { stateStore.readText() }.getOrNull() ?: return null
+        val o = runCatching { org.json.JSONObject(txt) }.getOrNull() ?: return null
+        val now = System.currentTimeMillis()
+        neighborCache.clear()
+        o.optJSONArray("neighbors")?.let { na ->
+            for (i in 0 until na.length()) {
+                val no = na.optJSONObject(i) ?: continue
+                val ls = no.optLong("ls", 0L)
+                if (now - ls > NEIGHBOR_TTL_MS) continue
+                val t = towerFromJson(no)
+                neighborCache[towerKey(t)] = SeenTower(t, ls)
+            }
+        }
+        val suspect = o.optJSONArray("suspect")?.let { a -> (0 until a.length()).map { a.optString(it) } }
+            ?: emptyList()
+        val alerts = o.optJSONArray("alerts")?.let { a ->
+            (0 until a.length()).mapNotNull { i ->
+                a.optJSONObject(i)?.let { Alert(it.optLong("ts"), it.optString("kind"), it.optString("detail")) }
+            }
+        } ?: emptyList()
+        return CellGuardState(
+            serving = o.optJSONObject("serving")?.let { towerFromJson(it) },
+            neighbors = neighborCache.values.sortedByDescending { it.lastSeen }.map { it.tower },
+            plmn = o.optString("plmn"),
+            operator = o.optString("operator"),
+            rat = o.optString("rat"),
+            frames = o.optLong("frames", 0L),
+            blockEnabled = o.optBoolean("block"),
+            detectEnabled = o.optBoolean("detect"),
+            ratLock = o.optBoolean("ratLock"),
+            suspect = suspect,
+            alerts = alerts,
+        )
     }
 
     /** True live capture count from the `# total=N` header line of /proc/cgcap/frames. */
@@ -294,17 +407,21 @@ class DetectorService : Service() {
     }
 
     private fun startForegroundState(s: CellGuardState) {
-        ServiceCompat.startForeground(
-            this,
-            NOTIF_ID,
-            buildNotification(s),
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            } else {
-                0
-            },
-        )
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            // Adding the location FGS type without the runtime permission granted
+            // makes Android 14+ reject startForeground, so only claim it when held.
+            if (hasLocationPermission()) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            t
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(s), type)
     }
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
 
     private fun updateNotification(s: CellGuardState) {
         if (!hasNotificationPermission()) return

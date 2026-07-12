@@ -30,10 +30,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -88,44 +93,60 @@ private fun towerLabel(t: Tower): String = t.op.ifBlank {
 @Composable
 fun MainScreen(vm: CellGuardViewModel) {
     val state by vm.state.collectAsState()
+    var tab by remember { mutableStateOf(0) }
 
     Scaffold(containerColor = MaterialTheme.colorScheme.background) { inner ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(inner),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            item { HeaderBar(state) }
-            item {
-                ToggleRow(
-                    title = "Block 2G/3G",
-                    subtitle = "Force LTE/5G, refuse legacy downgrade",
-                    checked = state.blockEnabled,
-                    onCheckedChange = vm::setBlock,
-                )
+        Column(Modifier.fillMaxWidth().padding(inner)) {
+            TabRow(
+                selectedTabIndex = tab,
+                containerColor = MaterialTheme.colorScheme.background,
+            ) {
+                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("MONITOR", fontFamily = FontFamily.Monospace, fontSize = 12.sp) })
+                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("SURVEY LOG", fontFamily = FontFamily.Monospace, fontSize = 12.sp) })
             }
-            item {
-                ToggleRow(
-                    title = "IMSI-catcher detection",
-                    subtitle = "Scan baseband frames for CSS signatures",
-                    checked = state.detectEnabled,
-                    onCheckedChange = vm::setDetect,
-                )
+            when (tab) {
+                0 -> MonitorTab(state, vm)
+                else -> SurveyScreen()
             }
-            item { ServingCard(state) }
-            item { NeighborTable(state.neighbors) }
-            item {
-                SectionLabel("ALERTS", count = state.alerts.size)
-            }
-            if (state.alerts.isEmpty()) {
-                item { EmptyHint("No alerts. Baseband looks clean.") }
-            } else {
-                items(state.alerts) { AlertRow(it) }
-            }
-            item { Spacer(Modifier.height(8.dp)) }
         }
+    }
+}
+
+@Composable
+private fun MonitorTab(state: CellGuardState, vm: CellGuardViewModel) {
+    LazyColumn(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item { HeaderBar(state) }
+        item {
+            ToggleRow(
+                title = "Block 2G/3G",
+                subtitle = "Force LTE/5G, refuse legacy downgrade",
+                checked = state.blockEnabled,
+                onCheckedChange = vm::setBlock,
+            )
+        }
+        item {
+            ToggleRow(
+                title = "IMSI-catcher detection",
+                subtitle = "Scan baseband frames for CSS signatures",
+                checked = state.detectEnabled,
+                onCheckedChange = vm::setDetect,
+            )
+        }
+        item { ServingCard(state) }
+        item { NeighborTable(state.neighbors) }
+        item {
+            SectionLabel("ALERTS", count = state.alerts.size)
+        }
+        if (state.alerts.isEmpty()) {
+            item { EmptyHint("No alerts. Baseband looks clean.") }
+        } else {
+            items(state.alerts) { AlertRow(it) }
+        }
+        item { Spacer(Modifier.height(8.dp)) }
     }
 }
 
@@ -161,10 +182,15 @@ private fun HeaderBar(state: CellGuardState) {
                 fontWeight = FontWeight.Bold,
                 fontSize = 20.sp,
             )
+            val sub = buildString {
+                append(if (state.traveling) "traveling · " else "baseband monitor · ")
+                append("${state.areas} area(s) · ${state.loggedTowers} logged")
+            }
             Text(
-                "baseband monitor",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                sub,
+                color = if (state.traveling) CgCyan else MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
             )
         }
         Row(
